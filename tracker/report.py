@@ -1980,7 +1980,10 @@ def run_report(settings: dict) -> None:
                   f"churn — re-download the full {label} book. Statuses left as-is this run.")
             return  # discard `after`, keep the pre-call book
         all_clients = after
-        print(f"  {label} portal truth: " + fmt(_s))
+        _later = int(_s.get("not_started", 0) or 0)
+        print(f"  {label} portal truth: " + fmt(_s)
+              + (f"; {_later} not started yet (next year's plans), not counted until they start"
+                 if _later else ""))
 
     _apply_truth(apply_ambetter_truth, "Ambetter",
                  lambda s: f"+{s['added_from_portal']} added, "

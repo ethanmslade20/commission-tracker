@@ -310,6 +310,13 @@ def apply_oscar_truth(all_clients: pd.DataFrame,
     t_keys = set(ac["_nm"]) | (set(ac["_em"]) - {""}) | (set(ac["_ph"]) - {""})
     missing = o_active[o_active.apply(
         lambda r: not _match(r["nm"], r["em"], r["ph"], t_keys), axis=1)]
+    # Not before the plan has started (same rule as Ambetter): from November the book
+    # lists next year's "Paid/Unpaid binder" rows starting 1/1, which would count as
+    # active clients now. The first book pulled after the start date adds them, if
+    # HealthSherpa still lacks them. (Ethan 2026-11-30)
+    _later = missing["start"] > today
+    n_not_started = int(_later.sum())
+    missing = missing[~_later]
     new_rows = []
     for _, r in missing.iterrows():
         eff = r["start"]
@@ -344,6 +351,7 @@ def apply_oscar_truth(all_clients: pd.DataFrame,
         "absent_kept": n_absent_kept,
         "protected_new_sales": n_protected,
         "added_from_portal": len(new_rows),
+        "not_started": n_not_started,
     }
 
 
@@ -520,6 +528,14 @@ def apply_anthem_truth(all_clients: pd.DataFrame,
 
     t_keys = set(ac["_k"])
     miss = a_act[~a_act["key"].isin(t_keys)]
+    # Not before the plan has started (same rule as Ambetter): from November the book
+    # lists next year's plans as "Future Active" (Nov 30 2026: 14 rows starting
+    # 1/1/2027, 5 of them not in HealthSherpa), which would count as active clients
+    # now. The first book pulled after the start date adds them, if the tracker
+    # still lacks them. (Ethan 2026-11-30)
+    _later = miss["eff"] > today
+    n_not_started = int(_later.sum())
+    miss = miss[~_later]
     new_rows = []
     for _, r in miss.iterrows():
         f, l = _split_lastfirst(r["Client Name"])
@@ -541,6 +557,7 @@ def apply_anthem_truth(all_clients: pd.DataFrame,
         "cancelled_lapsed": n_lapsed, "cancelled_dropped": n_dropped,   # dropped always 0 now
         "absent_kept": n_absent_kept,
         "protected_new_sales": n_protected, "added_policies": len(new_rows),
+        "not_started": n_not_started,
     }
 
 
@@ -622,6 +639,10 @@ def apply_cigna_truth(all_clients: pd.DataFrame,
     t_keys = set(ac["_nm"]) | (set(ac["_em"]) - {""}) | (set(ac["_ph"]) - {""})
     missing = c_active[c_active.apply(
         lambda r: not _match(r["nm"], r["em"], r["ph"], t_keys), axis=1)]
+    # Not before the plan has started (same rule as Ambetter). (Ethan 2026-11-30)
+    _later = missing["start"] > today
+    n_not_started = int(_later.sum())
+    missing = missing[~_later]
     new_rows = []
     for _, r in missing.iterrows():
         eff = r["start"]
@@ -658,4 +679,5 @@ def apply_cigna_truth(all_clients: pd.DataFrame,
         "absent_kept": n_absent_kept,
         "protected_new_sales": n_protected,
         "added_from_portal": len(new_rows),
+        "not_started": n_not_started,
     }
