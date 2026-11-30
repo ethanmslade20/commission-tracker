@@ -18,6 +18,10 @@ Recognized files:
   Oscar_INDIVIDUAL_Book_*.csv           Oscar book    -> carrier_books/oscar.csv
   Producer ToolBox*Clients report.csv   Anthem book   -> carrier_books/anthem.csv
   Jarvis*BookOfBusiness*.xlsx           UHC book      -> carrier_books/uhc_source.xlsx
+  agent_authorization-export-*.csv      HealthSherpa approval list: EVERY new file is copied
+                                        to data/auth_exports/ (no report started). The upload
+                                        text reads approval switches from there (auth_flips),
+                                        because the report job can't read ~/Downloads.
   book_of_business*.csv                 GA Access / Get Covered IL agent book: EVERY new pull
                                         -> snapshots/roster/<st>_<date>.parquet (dated history),
                                         the newest whole one per state (not partial)
@@ -167,6 +171,45 @@ def _archived_yes(src, is_text=False):
         return sum(1 for row in r if len(row) > i and row[i].strip().lower() == "yes")
     except Exception:
         return -1
+
+
+AUTH_DIR = _ROOT / "data" / "auth_exports"
+
+
+def _copy_auth_exports(fresh, mark):
+    """HealthSherpa approval lists (agent_authorization-export-*.csv), Ethan 2026-11-30.
+    Every new one is copied, unchanged, to data/auth_exports/ for the upload text's
+    approval-switch count (tracker/auth_flips). The report job runs under a launchd
+    shell that macOS doesn't let read ~/Downloads; this sweeper can. Only his own
+    account's files are copied (every Agent Name row names him). No report is started:
+    the next HealthSherpa upload's text reads them."""
+    import csv
+    from tracker.config import get_agent
+    ag = get_agent()
+    fn, ln = str(ag["first_name"]).lower(), str(ag["last_name"]).lower()
+    for p in sorted(_DL.glob("agent_authorization-export-*.csv")):
+        try:
+            if time.time() - p.stat().st_mtime <= _MIN_AGE_S or not fresh(p):
+                continue
+        except OSError:
+            continue
+        ok = False
+        try:
+            with open(p, newline="", errors="replace") as f:
+                r = csv.DictReader(f)
+                cols = r.fieldnames or []
+                if "Authorization Status" in cols and "Agent Name" in cols:
+                    names = [str(row.get("Agent Name") or "").lower() for row in r]
+                    ok = bool(names) and all(fn in n and ln in n for n in names)
+        except Exception:
+            ok = False
+        if ok:
+            AUTH_DIR.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(p, AUTH_DIR / p.name)
+            _log(f"approval list copied: {p.name}")
+        else:
+            _log(f"SKIPPED approval list {p.name}: not his account's authorization export")
+        mark(p)
 
 
 def _stage_access_books(fresh, mark) -> list:
@@ -522,6 +565,11 @@ def _sweep(staged):
             shutil.copy2(p, _ROOT / dest)
             staged.append(label)
             mark(p)
+
+    try:
+        _copy_auth_exports(fresh, mark)
+    except Exception as e:
+        _log(f"!! approval-list copy failed: {type(e).__name__}: {e}")
 
     try:
         staged += _stage_access_books(fresh, mark)

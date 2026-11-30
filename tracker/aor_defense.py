@@ -31,10 +31,31 @@ _HS_PATH = _ROOT / "input" / "healthsherpa.csv"
 
 # Blended per-member commission (net ÷ member-months across carriers ≈ $22-23).
 _PMPM = 23.0
+_ACTIVE_ST = ("Effectuated", "PendingEffectuation", "PendingFollowups")
 
 from tracker.config import get_agent
 _AGENT = get_agent()
 _ETHAN_NPN = _AGENT["npn"]
+
+
+def _row_pks(rows) -> set:
+    """The upload text's person keys for export rows: "<name key>@<state>#e:<email>" and
+    "...#p:<phone>" (report._person_keys), to tell one client from a same-name stranger."""
+    from tracker.auth_flips import _key as _nkey
+    from tracker.state_roster import phone10
+    out = set()
+    for _, r in rows.iterrows():
+        k = _nkey(r.get("first_name", ""), r.get("last_name", ""))
+        if not k:
+            continue
+        ns = f"{k}@{str(r.get('state', '') or '').strip().lower()}"
+        em = str(r.get("email", "") or "").strip().lower()
+        ph = phone10(r.get("phone"))
+        if "@" in em:
+            out.add(f"{ns}#e:{em}")
+        if ph:
+            out.add(f"{ns}#p:{ph}")
+    return out
 
 
 def _load_json(path, default):
@@ -74,6 +95,9 @@ def build_aor_defense(risk_path=_RISK_PATH, hs_path=_HS_PATH, handled_path=_HAND
         return re.sub(r"[^a-z]", "", (p[0] + p[-1]).lower()) if p else ""
     scraped_names = {_fl_key(r.get("name", "")) for r in risk}
     known_aor = _load_json(_ROOT / "data" / "known_aor.json", {})
+    known_pks = _load_json(_ROOT / "data" / "known_aor_pks.json", {})
+    if not isinstance(known_pks, dict):
+        known_pks = {}
     for k, disp in known_aor.items():
         if _fl_key(disp) in scraped_names:
             continue
@@ -88,7 +112,34 @@ def build_aor_defense(risk_path=_RISK_PATH, hs_path=_HS_PATH, handled_path=_HAND
                 a = m["policy_aor"].fillna("").astype(str)
                 foreign = m[a.str.strip().ne("") & ~a.str.contains("None")
                             & ~a.str.contains(_ETHAN_NPN) & ~a.str.contains(_AGENT["last_name"], case=False)]
-                row = (foreign.iloc[0] if len(foreign) else m.iloc[-1])
+                # WON BACK since that file was written (Ethan 2026-11-30). known_aor.json is
+                # the PREVIOUS run's taken set (the upload text rewrites it after this runs).
+                # No foreign AOR left and an active plan credited to him = the upload text's
+                # own "won back" test, so don't list them as taken: Tomeika Mack, Brandy
+                # Vedros, Koda Mckeever and Norman Collins were texted "newly taken" Nov 24-25
+                # in the same runs that announced them won back (their new 2027 apps).
+                _al = a.str.lower()
+                _his_act = m[(a.str.contains(_ETHAN_NPN, regex=False)
+                              | (_al.str.contains(_AGENT["first_name"].lower(), regex=False)
+                                 & _al.str.contains(_AGENT["last_name"].lower(), regex=False)))
+                             & m["policy_status"].isin(_ACTIVE_ST)]
+                # Only when that active plan is the SAME person who was taken: their
+                # name + state + email/phone key is among the keys the upload text saved
+                # for this taken name (data/known_aor_pks.json). An active same-name client
+                # elsewhere must not hide a steal whose own rows already left the export
+                # (the case this detector is for); with no saved keys, nothing is skipped.
+                if not len(foreign) and len(_his_act):
+                    if _row_pks(_his_act) & set(known_pks.get(k) or []):
+                        continue
+                    # Not provably them: keep listing the steal, but never on an app that is
+                    # active and his (that is someone else's plan, or a renewal of theirs).
+                    _rest = m.drop(index=_his_act.index)
+                    row = _rest.iloc[-1] if len(_rest) else None
+                else:
+                    row = (foreign.iloc[0] if len(foreign) else m.iloc[-1])
+                if row is None:
+                    risk.append(entry)
+                    continue
                 entry.update({
                     "exchange_id": str(row.get("ffm_app_id", "")).strip(),
                     "last_synced": str(row.get("last_ede_sync", ""))[:10],
@@ -414,11 +465,34 @@ def alert_new_aor_changes(df, send=None) -> list:
     known_aor = _load_json(_ROOT / "data" / "known_aor.json", {})
     _known = {_flk(v) for v in known_aor.values()}
 
+    # Apps active and credited to Ethan in the current export (Ethan 2026-11-30).
+    # known_aor.json is the PREVIOUS run's taken set, so a client won back since then
+    # still sits in it; when the app on their row is active and his, they are not taken.
+    _his_active = set()
+    try:
+        _hs = pd.read_csv(_HS_PATH, dtype=str, low_memory=False).fillna("")
+        _a = _hs["policy_aor"].astype(str)
+        _al = _a.str.lower()
+        _mine = (_a.str.contains(_ETHAN_NPN, regex=False)
+                 | (_al.str.contains(_AGENT["first_name"].lower(), regex=False)
+                    & _al.str.contains(_AGENT["last_name"].lower(), regex=False)))
+        _his_active = {re.sub(r"\.0$", "", x.strip())
+                       for x in _hs.loc[_mine & _hs["policy_status"].isin(_ACTIVE_ST), "ffm_app_id"]
+                       if x.strip()}
+    except Exception:
+        pass
+
+    def _row_xid(row) -> str:
+        return re.sub(r"\.0$", "", str(row.get("Exchange ID", "") or "").strip()).replace("nan", "")
+
     def _confirmed(row) -> bool:
         # policy_aor named another agent (build set "Taken By"), or the report's
-        # fully-processed carrier-truth set already lists them as taken.
+        # fully-processed carrier-truth set already lists them as taken — unless the
+        # app on this row is active and his now (won back since that set was written).
         if str(row.get("Taken By", "") or "").strip():
             return True
+        if _row_xid(row) and _row_xid(row) in _his_active:
+            return False
         return _flk(row.get("Client", "")) in _known
 
     all_taken = df[df["Type"] == "Taken"]
@@ -428,11 +502,14 @@ def alert_new_aor_changes(df, send=None) -> list:
 
     cur = {}  # name-key -> display name (first occurrence wins)
     cur_ids = {}  # name-key -> Exchange ID of that row ("" when blank)
-    for _nm, _x in zip(taken["Client"], taken.get("Exchange ID", pd.Series("", index=taken.index))):
+    cur_by = {}  # name-key -> that row names the other agent (policy_aor is foreign)
+    for _nm, _x, _by in zip(taken["Client"], taken.get("Exchange ID", pd.Series("", index=taken.index)),
+                            taken.get("Taken By", pd.Series("", index=taken.index))):
         _nk = re.sub(r"[^a-z]", "", str(_nm).lower())
         if _nk:
             cur.setdefault(_nk, _nm)
             cur_ids.setdefault(_nk, re.sub(r"\.0$", "", str(_x or "").strip()).replace("nan", ""))
+            cur_by.setdefault(_nk, bool(str(_by or "").strip()) and str(_by).lower() != "nan")
     # The Exchange IDs behind each alerted name (data/aor_alerted_ids.json,
     # {name_key: [ids]}, Ethan 2026-10-28). The name-keyed set alone silences a later
     # steal of a DIFFERENT client with the same name (two same-name clients in GA/SC
@@ -446,7 +523,10 @@ def alert_new_aor_changes(df, send=None) -> list:
         if k not in alerted:
             return False
         x = cur_ids.get(k, "")
-        return not (x and ids_map.get(k) and x not in ids_map[k])
+        # A known name on an app id not seen before alerts only when THAT app's
+        # policy_aor names another agent. Without it, a client's own new app (a 2027
+        # renewal) re-fired the alert off the previous run's taken list (Nov 24-25).
+        return not (x and ids_map.get(k) and x not in ids_map[k] and cur_by.get(k))
 
     alerted_path = _ROOT / "data" / "aor_alerted.json"
     first_run = not alerted_path.exists()
@@ -483,9 +563,13 @@ def alert_new_aor_changes(df, send=None) -> list:
 
     new = [(k, n) for k, n in cur.items() if not _already(k)]
 
+    _new_keys = {k for k, _ in new}
     alerted |= set(cur.keys())  # append-only: once CONFIRMED taken, never alert again
     for k in cur:
-        if cur_ids.get(k):
+        # Record the app id behind an alert, or a foreign-AOR app. A known name's new
+        # app that ISN'T foreign (their own renewal) is not recorded: it isn't taken, and
+        # recording it would silence a real steal of that app later.
+        if cur_ids.get(k) and (k in _new_keys or cur_by.get(k) or not ids_map.get(k)):
             ids_map.setdefault(k, set()).add(cur_ids[k])
     alerted_path.parent.mkdir(parents=True, exist_ok=True)
     alerted_path.write_text(json.dumps(sorted(alerted), indent=1))

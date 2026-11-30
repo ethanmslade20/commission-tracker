@@ -626,6 +626,7 @@ def _upload_summary(all_clients, pastdue, snapshot_dir, today=None, watch=None, 
     # id (old app lapsed, new one active) is still recognised as the same client.
     lost_ids, aor_ids, act_ids, _row_pk = {}, {}, {}, {}
     rlost_ids = {}
+    _act_rows = []     # active_mine rows with their contact info, for the approval switches
     def _cell(v):
         return "" if v is None or (isinstance(v, float) and pd.isna(v)) else str(v).strip()
     def _ident(r, k):
@@ -707,6 +708,11 @@ def _upload_summary(all_clients, pastdue, snapshot_dir, today=None, watch=None, 
             else:
                 active_mine[k] = _disp(f, l)
                 act_ids.setdefault(k, set()).add(_id)
+                _act_rows.append({"key": k, "name": _disp(f, l), "first": f, "last": l,
+                                  "email": r.get("email"), "phone": r.get("phone"),
+                                  "state": _cell(r.get("state")), "id": _id,
+                                  "pks": sorted(_person_keys(r, k)),
+                                  "since": r.get("submission_date")})
         pid = re.sub(r"\.0$", "", str(r.get("ffm_app_id") or "").strip())
         if pid and pid.lower() != "nan":
             pol.add(pid)
@@ -904,6 +910,133 @@ def _upload_summary(all_clients, pastdue, snapshot_dir, today=None, watch=None, 
     won_aor_keys = [k for k in (base_aor or {})
                     if k not in aor and k in active_mine and k not in base_wb]
 
+    # APPROVAL SWITCHES (Ethan 2026-11-30). A client who approved ANOTHER agent on
+    # HealthSherpa is taken in his book ("I count authorized by another agent as the
+    # same thing as take", Nov 14), weeks before policy_aor moves, so these texts kept
+    # saying "Lost 0" through 7 switches Nov 23-29. tracker/auth_flips reads the newest
+    # all-status authorization export (see its docstring for who counts). A switch is
+    # counted once: in the first text that sees it, plus every later text that same day
+    # (like every day-total line), even if the plan moves in between. The plan later
+    # moving or lapsing is that same loss, so on a later day it goes on a ☑️ line
+    # instead of counting twice; that is decided by the person's own app ids / person
+    # keys, never by name. A client who approves him again, or is won back, is
+    # forgotten, so a second switch counts afresh.
+    # Ledger: data/auth_switch_texted.json {name_key@state: {key, name, at, texted,
+    # ids, pks}}, written only when the text sends. Its first run records the people
+    # who had already switched as "baseline" (old news: no line, and never ☑️, since
+    # no text counted them).
+    sw_now, sw_ok, sw_src = {}, set(), None
+    _sw_path = _data / "auth_switch_texted.json"
+    _sw_file, _sw_bad = None, False
+    if _sw_path.exists():
+        try:
+            _raw = json.loads(_sw_path.read_text())
+            if not isinstance(_raw, dict):
+                raise ValueError("not a mapping")
+            _sw_file = {str(p): v for p, v in _raw.items() if isinstance(v, dict)}
+        except Exception as _e:
+            _sw_bad = True
+            print(f"  !! data/auth_switch_texted.json is unreadable ({_e}) — approval switches "
+                  f"skipped this run; restore it from a backup")
+    _sw_unreadable = False
+    if not _sw_bad:
+        try:
+            from tracker.auth_flips import load_switches
+            sw_now, sw_ok, sw_src = load_switches(_act_rows)
+        except OSError as _e:
+            _sw_unreadable = True
+            print(f"  !! can't read data/auth_exports ({_e}) — approval switches skipped")
+        except Exception as _e:
+            print(f"  (approval switches skipped: {_e})")
+    sw_first = _sw_file is None and sw_src is not None and not _sw_bad
+    base_sw = dict(_sw_file or {})
+    _won_now = set(won_lost_keys) | set(won_aor_keys)
+    if sw_first:
+        _sw_new, _sw_today, _sw_back, _sw_clear = [], [], [], []
+        print(f"  Approval switches: ledger started — {len(sw_now)} client(s) already "
+              f"approved another agent, recorded without a text")
+    else:
+        _sw_back = [p for p in base_sw if p in sw_ok and p not in sw_now]
+        # Won back the other way (the plan is his again) and not switched now: forget.
+        _sw_clear = [p for p, v in base_sw.items()
+                     if p not in _sw_back and p not in sw_now and v.get("key") in _won_now]
+        _sw_new = [p for p in sw_now if p not in base_sw]
+        _sw_today = [p for p, v in base_sw.items()
+                     if v.get("texted") == _today_str and p not in _sw_back and p not in _sw_clear]
+    _sw_gone = set(_sw_back) | set(_sw_clear)
+
+    def _sw_ident(ents):
+        _i, _p = set(), set()
+        for v in ents:
+            _i |= {str(x) for x in (v.get("ids") or [])}
+            _p |= {str(x) for x in (v.get("pks") or [])}
+        return _i, _p
+    # In today's switch line (texted earlier today, or new now) vs counted on an earlier day.
+    _t_ids, _t_pks = _sw_ident([base_sw[p] for p in _sw_today] + [sw_now[p] for p in _sw_new])
+    _e_ids, _e_pks = _sw_ident(v for p, v in base_sw.items()
+                               if p not in _sw_gone and v.get("texted") not in (None, "", "baseline", _today_str))
+
+    def _sw_covers(k, ids_map, I, P):
+        # Every row behind this lost/taken entry belongs to that switched person.
+        _i = ids_map.get(k) or set()
+        return bool(_i) and (bool(I) or bool(P)) and all(
+            _x in I or bool(_row_pk.get(_x, set()) & P) for _x in _i)
+    _sw_conf = []
+    for _keys, _ids in ((_new_aor_keys, aor_ids), (_new_lost_keys, lost_ids), (_new_rlost_keys, rlost_ids)):
+        _keep = []
+        for k in _keys:
+            if _sw_covers(k, _ids, _t_ids, _t_pks):
+                continue                              # already in today's switch line
+            if _sw_covers(k, _ids, _e_ids, _e_pks):
+                _sw_conf.append(k)                    # counted as a switch on an earlier day
+                continue
+            _keep.append(k)
+        _keys[:] = _keep
+    # A switched client also behind on payment is one loss, not two: drop them from the
+    # past-due line when they're in today's switch line, and put them on the ☑️ line when
+    # an earlier day's text counted the switch. Matched by person (name + state, or the
+    # name + state + email/phone key), never by name alone: every past-due row behind
+    # that name has to be the switched person.
+    _pd_rows = {}
+    if pastdue is not None and not pastdue.empty:
+        for _, r in pastdue.iterrows():
+            _k = _key(r.get("first_name", ""), r.get("last_name", ""))
+            if _k:
+                _pd_rows.setdefault(_k, []).append(({f"{_k}@{_cell(r.get('state')).lower()}"},
+                                                    _person_keys(r, _k)))
+    _t_pids = set(_sw_today) | set(_sw_new)
+    _e_pids = {p for p, v in base_sw.items()
+               if p not in _sw_gone and v.get("texted") not in (None, "", "baseline", _today_str)}
+
+    def _pd_is(k, pids, pks):
+        _rs = _pd_rows.get(k) or []
+        return bool(_rs) and all(bool(_i & pids) or bool(_p & pks) for _i, _p in _rs)
+    new_pd = []
+    for k, v in pdue.items():
+        if day_pd is None or k in day_pd:
+            continue
+        if _pd_is(k, _t_pids, _t_pks):
+            continue                                  # already in today's switch line
+        if _pd_is(k, _e_pids, _e_pks):
+            _sw_conf.append(k)                        # counted as a switch on an earlier day
+            continue
+        new_pd.append(v)
+    _sw_conf_names = list(dict.fromkeys(aor.get(k) or lost.get(k) or rlost.get(k) or pdue.get(k)
+                                        for k in _sw_conf))
+    # One entry per switched PERSON; two same-name clients in different states both count
+    # (the state is added so the text shows two people, not one name twice).
+    _sw_list = ([(base_sw[p].get("name") or p, p) for p in _sw_today]
+                + [(sw_now[p]["name"], p) for p in _sw_new])
+    _sw_dup = {n for n, _ in _sw_list if sum(1 for m, _ in _sw_list if m == n) > 1}
+    new_sw = [f"{n} ({p.rsplit('@', 1)[-1].upper()})" if n in _sw_dup else n for n, p in _sw_list]
+    # A client the 🏆 won-back line already announces isn't celebrated a second time.
+    sw_back = [sw_now.get(p, {}).get("name") or base_sw[p].get("name") or p for p in _sw_back
+               if base_sw[p].get("key") not in _won_now]
+    if sw_now or _sw_back or _sw_clear:
+        print(f"  Approval switches: {len(sw_now)} active client(s) approved another agent "
+              f"({len(_sw_new)} new, {len(_sw_today)} earlier today, {len(_sw_back)} came back, "
+              f"{len(_sw_clear)} won back)")
+
     # ONE-TIME TRACKER CORRECTION (data/correction_pending.json, see tracker/correction.py).
     # A fix that re-sorts many clients at once (e.g. 14 stale "active" clients becoming
     # "AOR taken") is NOT news: pull the approved people out of the new-lost / new-taken
@@ -949,6 +1082,11 @@ def _upload_summary(all_clients, pastdue, snapshot_dir, today=None, watch=None, 
         (_data / "known_lapsed.json").write_text(json.dumps({**vexp, **lost, **rlost}, indent=2))
         (_data / "known_roster_lost.json").write_text(json.dumps(rlost, indent=2))
         (_data / "known_aor.json").write_text(json.dumps(aor, indent=2))
+        # Who each taken name IS (name + state + email/phone keys of the rows behind it),
+        # so AOR Defense can tell a won-back client from a same-name stranger.
+        (_data / "known_aor_pks.json").write_text(json.dumps(
+            {k: sorted(set().union(*[_row_pk.get(_x, set()) for _x in aor_ids.get(k, set())]))
+             for k in aor}, indent=1, sort_keys=True))
         (_data / "known_pastdue.json").write_text(json.dumps(pdue, indent=2))
         (_data / "known_policies.json").write_text(json.dumps(sorted(pol), indent=2))
         # Persist today's opening book so later same-day pulls keep counting from the
@@ -965,6 +1103,15 @@ def _upload_summary(all_clients, pastdue, snapshot_dir, today=None, watch=None, 
         (_data / "winback_alerted.json").write_text(
             json.dumps(sorted(base_wb | set(won_lost_keys) | set(won_aor_keys)), indent=1))
         (_data / "watch_texted.json").write_text(json.dumps(_wt_now, indent=1, sort_keys=True))
+        if not _sw_bad and (sw_src is not None or _sw_file is not None):
+            _sw_save = {p: v for p, v in base_sw.items() if p not in _sw_gone}
+            for p in (list(sw_now) if sw_first else _sw_new):
+                _at = sw_now[p].get("at")
+                _sw_save[p] = {"key": sw_now[p]["key"], "name": sw_now[p]["name"],
+                               "at": _at.strftime("%Y-%m-%dT%H:%M:%SZ") if pd.notna(_at) else "",
+                               "texted": "baseline" if sw_first else _today_str,
+                               "ids": sw_now[p]["ids"], "pks": sw_now[p]["pks"]}
+            _sw_path.write_text(json.dumps(_sw_save, indent=1, sort_keys=True))
         marker.write_text(h)
 
     if first_run:
@@ -980,7 +1127,7 @@ def _upload_summary(all_clients, pastdue, snapshot_dir, today=None, watch=None, 
     if _new_names:
         _signed += f":\n • {_fmt(_new_names)}"
     lines = [f"HealthSherpa updated · {d}", _signed]
-    total = len(new_lost) + len(new_pd) + len(new_aor) + len(new_rlost)
+    total = len(new_lost) + len(new_pd) + len(new_aor) + len(new_rlost) + len(new_sw)
     if total == 0:
         if not new_vexp and not stale_lost:
             lines.append("⬇️ Lost 0 clients — all clear.")
@@ -992,6 +1139,8 @@ def _upload_summary(all_clients, pastdue, snapshot_dir, today=None, watch=None, 
             lines.append(f" • Behind on payment: {_fmt(new_pd)}")
         if new_aor:
             lines.append(f" • Taken by another agent: {_fmt(new_aor)}")
+        if new_sw:
+            lines.append(f" • Approved another agent: {_fmt(new_sw)}")
         if new_rlost:
             lines.append(f" • Left the GA/IL Access book (suspected — verify): {_fmt(new_rlost)}")
     from tracker.pastdue import stale_books
@@ -1009,6 +1158,23 @@ def _upload_summary(all_clients, pastdue, snapshot_dir, today=None, watch=None, 
         lines.append(f"🎉 Won back (were cancelled): {_fmt(won_lost)}")
     if won_aor:
         lines.append(f"🏆 Won back from another agent: {_fmt(won_aor)}")
+    if sw_back:
+        lines.append(f"🏆 Approved you again (had approved another agent): {_fmt(sw_back)}")
+    if _sw_conf_names:
+        lines.append(f"☑️ Approved another agent earlier (already counted): {_fmt(_sw_conf_names)}")
+    if sw_src is not None and (pd.Timestamp.now(tz="UTC") - sw_src).days >= 2:
+        lines.append(f"📅 Your HealthSherpa approval list is from "
+                     f"{sw_src.tz_convert('America/Denver'):%b %d}, so newer approval "
+                     f"switches aren't counted yet.")
+    elif _sw_unreadable:
+        lines.append("⚠️ The tracker can't read its approval-list folder (data/auth_exports), so "
+                     "approval switches aren't being counted.")
+    elif sw_src is None and _sw_file is not None:
+        lines.append("📅 No HealthSherpa approval list (all statuses) has come in, so approval "
+                     "switches aren't being counted.")
+    if _sw_bad:
+        lines.append("⚠️ The approval-switch record (data/auth_switch_texted.json) is unreadable — "
+                     "switches skipped until it's restored.")
     if back_in_book:
         lines.append(f"↩️ Back in the GA/IL Access book (suspected loss undone): {_fmt(back_in_book)}")
     if still_yours:
