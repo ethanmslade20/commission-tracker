@@ -187,6 +187,92 @@ def build_all_clients(months: dict) -> pd.DataFrame:
     all_df["term_date"]      = pd.to_datetime(all_df.get("term_date"),      errors="coerce")
     all_df["submission_date"] = pd.to_datetime(all_df.get("submission_date"), errors="coerce")
 
+    from tracker.config import get_agent as _get_agent
+    _ag = _get_agent()
+    _aor = (all_df["policy_aor"].fillna("").astype(str)
+            if "policy_aor" in all_df.columns else pd.Series("", index=all_df.index))
+    _aor_l = _aor.str.strip().str.lower()
+    _foreign_aor = (~_aor_l.isin(["", "none", "nan"])
+                    & ~_aor.str.contains(str(_ag["npn"]), regex=False)
+                    & ~(_aor_l.str.contains(str(_ag["first_name"]).lower(), regex=False)
+                        & _aor_l.str.contains(str(_ag["last_name"]).lower(), regex=False)))
+
+    # NEXT YEAR'S APPLICATION NEVER REPLACES THIS YEAR'S PLAN (Ethan 2026-12-02).
+    # HealthSherpa drops a client's current-year row from its export as soon as ANY
+    # next-year application is started, so the newest snapshot holds only that next-year
+    # app. Taking it as the person's record let a 2027 app the client cancelled before
+    # it began ("Canceled at the member's request") stand in for a 2026 plan their
+    # carrier book shows in force and paid through 12/31: the record took the 2027 app id
+    # and status, was dated ~10/31 by the commission chain, and was counted lost (8
+    # people on Dec 2). An app that starts in a later plan year says nothing about this
+    # year's coverage, so its rows are SET ASIDE (left out of the person's record):
+    #   1. every next-year row of a person who has a row for THIS plan year: the record
+    #      is their last-seen this-year plan, and carrier-book truth rules its status
+    #      downstream as for everyone (an expired verification on that plan, too);
+    #   2. every next-year row of a person with no this-year row whose NEWEST next-year
+    #      state is not active (cancelled, unsubmitted): not a loss this year. With
+    #      nothing else left the person drops out, and a carrier book that has their plan
+    #      adds them back (one 2026 client known only from the Ambetter book; the others
+    #      never had a plan with him). All their next-year rows go, not just the cancelled
+    #      one: an app pending in November and cancelled in December must not fall back
+    #      to the stale November "pending" row and read as active.
+    # The set-aside rows still count as seen (last_seen): the person IS in the newest
+    # export, so the "missing from the latest export" tripwire stays quiet. The newest
+    # one is carried as next_app_* for the upload text's "Signed" count. A this-year plan
+    # that was active when HealthSherpa dropped it for the next-year app stays the
+    # record over older this-year apps HealthSherpa still exports (a cancelled duplicate
+    # app kept sitting in the export next to one client's real plan).
+    # WHO the agent is still moves at once, both ways, so this never moves anyone between
+    # "his" and "taken": a next-year app ANOTHER agent wrote still stands in (a client
+    # switched to another agent is counted taken right away — his rule, Nov 14 2026), and
+    # so does his own next-year app for a client whose this-year plan is another agent's
+    # (a win-back counts when he writes it). From Jan 1 these are the current plan
+    # year's apps and take over as usual.
+    _plan_year = pd.Timestamp.today().year
+    _yr = all_df["effective_date"].dt.year
+    _next_yr = _yr > _plan_year
+    _this_yr = _yr == _plan_year
+    _has_this = all_df["_pkey"].map(_this_yr.groupby(all_df["_pkey"]).any()).eq(True)
+    _aor_blank = _aor_l.isin(["", "none", "nan"])
+    _this_aor = all_df[_this_yr & ~_aor_blank].assign(_fa=_foreign_aor)
+    _this_taken = _this_aor.sort_values(["_pkey", "month", "_srank"]).groupby("_pkey")["_fa"].last()
+    _cur_taken = all_df["_pkey"].map(_this_taken).eq(True)
+    _ny_last = (all_df[_next_yr].sort_values(["_pkey", "month", "_srank"])
+                .groupby("_pkey")["_srank"].last())         # newest next-year state (active last)
+    _ny_dead = all_df["_pkey"].map(_ny_last).eq(0)
+    _set_aside = _next_yr & ~_foreign_aor & (
+        (_has_this & ~_cur_taken)                            # 1. this year's plan is the record
+        | (~_has_this & _ny_dead))                           # 2. next-year app ended, no plan this year
+    all_df["_sort_month"] = all_df["month"]
+    _seen_all = all_df.groupby("_pkey")["month"].max()
+    _next_app = pd.DataFrame()
+    if _set_aside.any():
+        _sa = all_df[_set_aside]
+        _na = _sa.sort_values(["_pkey", "month", "_srank"]).groupby("_pkey").last()
+        _next_app = pd.DataFrame({
+            "next_app_id": _na["ffm_app_id"] if "ffm_app_id" in _na.columns else "",
+            "next_app_status": _na["status"],
+            "next_app_members": (_na["applicant_count"] if "applicant_count" in _na.columns
+                                 else pd.Series(1, index=_na.index)),
+        })
+        # This year's active plan, last seen right before / while the next-year app
+        # appeared, is treated as still in the export (sorts with the newest month).
+        _ny_first = _sa.groupby("_pkey")["month"].min()
+        _ny_last = _sa.groupby("_pkey")["month"].max()
+        _kp = all_df[~_set_aside]
+        _app = (_kp["ffm_app_id"].astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
+                if "ffm_app_id" in _kp.columns else pd.Series("", index=_kp.index))
+        _app_last = _kp.assign(_a=_app).groupby(["_pkey", "_a"])["month"].transform("max")
+        _first = _kp["_pkey"].map(_ny_first)
+        _prev = _first.map(lambda m: str(pd.Period(m, freq="M") - 1) if isinstance(m, str) else "")
+        _carry = (_first.notna() & _this_yr[_kp.index] & (_kp["_srank"] == 1)
+                  & (_kp["month"] == _app_last) & (_kp["month"] >= _prev)
+                  & (_kp["month"] < _kp["_pkey"].map(_ny_last)))
+        all_df.loc[_carry[_carry].index, "_sort_month"] = _kp["_pkey"].map(_ny_last)[_carry]
+        all_df = all_df[~_set_aside].copy()
+        _foreign_aor = _foreign_aor[~_set_aside]
+        _aor_l = _aor_l[~_set_aside]
+
     # COVERAGE-END loss date (Ethan 2026-10-09). HealthSherpa's date_cancelled
     # (term_date) is the day HS PROCESSED a termination, not the day coverage
     # ended — its Oct 7-9 2026 re-sync stamped 10/08 on plans that ended in
@@ -229,15 +315,6 @@ def build_all_clients(months: dict) -> pd.DataFrame:
                       .groupby("_pkey").tail(1).index)
     _max_active_eff = all_df["_pkey"].map(
         _start[all_df["_srank"] == 1].groupby(all_df.loc[all_df["_srank"] == 1, "_pkey"]).max())
-    from tracker.config import get_agent as _get_agent
-    _ag = _get_agent()
-    _aor = (all_df["policy_aor"].fillna("").astype(str)
-            if "policy_aor" in all_df.columns else pd.Series("", index=all_df.index))
-    _aor_l = _aor.str.strip().str.lower()
-    _foreign_aor = (~_aor_l.isin(["", "none", "nan"])
-                    & ~_aor.str.contains(str(_ag["npn"]), regex=False)
-                    & ~(_aor_l.str.contains(str(_ag["first_name"]).lower(), regex=False)
-                        & _aor_l.str.contains(str(_ag["last_name"]).lower(), regex=False)))
     _cov_ok = (
         _in_latest
         & all_df.index.isin(_newest_idx)
@@ -253,7 +330,8 @@ def build_all_clients(months: dict) -> pd.DataFrame:
 
     # Sort: oldest month first, within same month inactive before active
     # → "last" in each group = most recent month, most active row
-    all_df = all_df.sort_values(["_pkey", "month", "_srank"])
+    # (_sort_month = month, except a this-year plan dropped for a next-year app, above)
+    all_df = all_df.sort_values(["_pkey", "_sort_month", "_srank"])
 
     # Fields that come from the most-recent (last) row
     last_fields = {
@@ -296,6 +374,10 @@ def build_all_clients(months: dict) -> pd.DataFrame:
         .reset_index()
         .rename(columns={"_pkey": "name_key"})
     )
+    # Set-aside next-year rows still count as seen; carry the newest one for the text.
+    agg["last_seen"] = agg["name_key"].map(_seen_all).fillna(agg["last_seen"])
+    for _c in ("next_app_id", "next_app_status", "next_app_members"):
+        agg[_c] = agg["name_key"].map(_next_app[_c]) if _c in _next_app.columns else pd.NA
 
     # term_date: NaT when the person still has an active plan
     agg["term_date"] = agg["_term_date_last"].where(agg["_has_active"] == 0, other=pd.NaT)
@@ -360,6 +442,7 @@ def build_all_clients(months: dict) -> pd.DataFrame:
         "dmi_outstanding", "dmi_expired", "svi_outstanding", "svi_expired", "followup_docs",
         "policy_aor", "last_ede_sync", "policy_number", "submission_date", "source",
         "npn_used", "submitting_agent_name", "hs_terminal", "coverage_end", "loss_basis",
+        "next_app_id", "next_app_status", "next_app_members",
     ]
     return agg[[c for c in cols if c in agg.columns]]
 

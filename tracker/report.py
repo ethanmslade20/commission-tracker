@@ -198,7 +198,34 @@ def _access_row_for(months: dict, client, cache: dict):
     return a.loc[hit[0]] if hit else None
 
 
-def _build_last_paid(settings: dict) -> dict:
+def _pay_name_key(m):
+    """'DOE, JANE' / 'Jane Doe' -> 'janedoe' (first + last, letters only)."""
+    x = re.sub(r"\b(family|household)\b", "", str(m), flags=re.I).strip()
+    if "," in x:
+        last, rest = x.split(",", 1); p = rest.split()
+        return re.sub(r"[^a-z]", "", ((p[0] if p else "") + last).lower())
+    p = x.split()
+    return re.sub(r"[^a-z]", "", ((p[0] + p[-1]) if len(p) >= 2 else x).lower())
+
+
+def _pay_polnorm(x):
+    v = re.sub(r"[^0-9a-z]", "", str(x).lower())
+    return v if len(v) >= 5 else ""
+
+
+def _pay_brand(c):
+    c = str(c).lower()
+    for kw, b in (("ambetter", "ambetter"), ("oscar", "oscar"), ("wellpoint", "anthem"),
+                  ("anthem", "anthem"), ("unitedhealth", "uhc"), ("united health", "uhc"),
+                  ("uhc", "uhc"), ("cigna", "cigna"), ("molina", "molina"),
+                  ("selecthealth", "selecthealth"), ("select health", "selecthealth"),
+                  ("blue", "bcbs"), ("bcbs", "bcbs")):
+        if kw in c:
+            return b
+    return re.sub(r"[^a-z]", "", c)[:10] or "other"
+
+
+def _build_last_paid(settings: dict, pay_df=None) -> dict:
     """Money-backed 'last month paid per client' lookups for loss-dating. Returns
     {"by_policy": {policy: 'YYYY-MM'}, "by_name": {name_key: 'YYYY-MM'},
      "by_carrier_names": {brand: {name_key: 'YYYY-MM'}}} — so a gone client can be matched
@@ -207,28 +234,7 @@ def _build_last_paid(settings: dict) -> dict:
     (data/commission_2025.json) with the live 2026 Insurance PAYMENTS sheet. Best-effort."""
     import json as _json
 
-    def _key(m):
-        x = re.sub(r"\b(family|household)\b", "", str(m), flags=re.I).strip()
-        if "," in x:
-            last, rest = x.split(",", 1); p = rest.split()
-            return re.sub(r"[^a-z]", "", ((p[0] if p else "") + last).lower())
-        p = x.split()
-        return re.sub(r"[^a-z]", "", ((p[0] + p[-1]) if len(p) >= 2 else x).lower())
-
-    def _polnorm(x):
-        v = re.sub(r"[^0-9a-z]", "", str(x).lower())
-        return v if len(v) >= 5 else ""
-
-    def _brand(c):
-        c = str(c).lower()
-        for kw, b in (("ambetter", "ambetter"), ("oscar", "oscar"), ("wellpoint", "anthem"),
-                      ("anthem", "anthem"), ("unitedhealth", "uhc"), ("united health", "uhc"),
-                      ("uhc", "uhc"), ("cigna", "cigna"), ("molina", "molina"),
-                      ("selecthealth", "selecthealth"), ("select health", "selecthealth"),
-                      ("blue", "bcbs"), ("bcbs", "bcbs")):
-            if kw in c:
-                return b
-        return re.sub(r"[^a-z]", "", c)[:10] or "other"
+    _key, _polnorm, _brand = _pay_name_key, _pay_polnorm, _pay_brand
 
     by_policy, by_name, by_carrier = {}, {}, {}
 
@@ -254,13 +260,16 @@ def _build_last_paid(settings: dict) -> dict:
     except Exception as e:
         print(f"  (2025 commission history skipped: {type(e).__name__})")
 
-    # 2026 live payments sheet
+    # 2026 live payments sheet (already read this run when pay_df is given)
     try:
         url = settings.get("payments_sheet_url"); imp = settings.get("impersonation_target", "")
-        if url:
-            from tracker.commissions import parse_payments_sheet
-            from tracker.sheets import _open_sheet
-            pdf = parse_payments_sheet(_open_sheet(url, imp))
+        if pay_df is not None or url:
+            if pay_df is not None:
+                pdf = pay_df
+            else:
+                from tracker.commissions import parse_payments_sheet
+                from tracker.sheets import _open_sheet
+                pdf = parse_payments_sheet(_open_sheet(url, imp))
             if pdf is not None and not pdf.empty:
                 for _, row in pdf.iterrows():
                     m = pd.to_datetime(row.get("payment_month"), errors="coerce")
@@ -270,6 +279,72 @@ def _build_last_paid(settings: dict) -> dict:
         print(f"  (2026 payments money-dating skipped: {type(e).__name__}: {e})")
 
     return {"by_policy": by_policy, "by_name": by_name, "by_carrier_names": by_carrier}
+
+
+def _currently_paid(settings: dict, pay_df=None, data_dir=None):
+    """Who the NEWEST commission statement still pays for current coverage — Ethan
+    2026-12-02: "if I'm getting paid on it, then it's still active" (an expired
+    verification is a loss only once the money stops).
+
+    Per carrier AND payment type (PMPM / New / Renewal; one-time Bonus lines don't
+    count), take that group's newest statement month L. A client is still paid when
+    that month nets a positive amount for them (a chargeback cancels it) for coverage
+    month L-1 or later (Ambetter-style carriers pay a month behind; a blank pay period
+    counts as L). Grouping by type matters because he pastes each month's two emailed
+    parts into one tab: until part 2 is in, a group that only comes in part 2 still
+    reads its previous month instead of looking unpaid. A late payment for an old
+    month (back pay) does not count.
+
+    Returns {"policies": set, "names": set of (brand, name_key), "as_of": "YYYY-MM"}
+    or None. The last good answer is kept in data/paid_current.json and reused when
+    the sheet can't be read, so a Google hiccup can't flip paid clients to lost."""
+    _dd = Path(data_dir) if data_dir else Path(__file__).resolve().parent.parent / "data"
+    cache = _dd / "paid_current.json"
+    try:
+        pdf = pay_df
+        if pdf is None:
+            url = settings.get("payments_sheet_url")
+            if not url:
+                raise RuntimeError("no payments_sheet_url")
+            from tracker.commissions import parse_payments_sheet
+            from tracker.sheets import _open_sheet
+            pdf = parse_payments_sheet(_open_sheet(url, settings.get("impersonation_target", "")))
+        if pdf is None or pdf.empty:
+            raise RuntimeError("payments sheet is empty")
+        d = pdf.copy()
+        d["_pm"] = pd.to_datetime(d["payment_month"], errors="coerce").dt.to_period("M")
+        d = d[d["_pm"].notna()]
+        _cov = pd.to_datetime(d["pay_period"], errors="coerce").dt.to_period("M")
+        d["_cov"] = _cov.where(_cov.notna(), d["_pm"])
+        d["_typ"] = d["description"].fillna("").astype(str).str.strip().str.lower()
+        d = d[~d["_typ"].str.contains("bonus")]
+        d["_b"] = d["carrier"].map(_pay_brand)
+        d["_amt"] = pd.to_numeric(d["amount"], errors="coerce").fillna(0)
+        _L = d.groupby(["_b", "_typ"])["_pm"].transform("max")
+        d = d[(d["_pm"] == _L) & (d["_cov"] >= _L - 1)]
+        d["_nk"] = d["member"].map(_pay_name_key)
+        d["_pn"] = d["policy_id"].map(_pay_polnorm)
+        _byn = d[d["_nk"] != ""].groupby(["_b", "_nk"])["_amt"].sum()
+        _byp = d[d["_pn"] != ""].groupby("_pn")["_amt"].sum()
+        out = {"policies": {k for k, v in _byp.items() if v > 0},
+               "names": {k for k, v in _byn.items() if v > 0},
+               "as_of": str(d["_pm"].max()) if len(d) else ""}
+        try:
+            cache.write_text(json.dumps({"as_of": out["as_of"], "policies": sorted(out["policies"]),
+                                         "names": sorted([list(k) for k in out["names"]])}, indent=1))
+        except Exception:
+            pass
+        return out
+    except Exception as e:
+        try:
+            c = json.loads(cache.read_text())
+            print(f"  (payments sheet unreadable — using the saved {c.get('as_of')} paid list: "
+                  f"{type(e).__name__}: {e})")
+            return {"policies": set(c.get("policies") or []),
+                    "names": {tuple(x) for x in c.get("names") or []}, "as_of": c.get("as_of", "")}
+        except Exception:
+            print(f"  !! payments sheet unreadable and no saved paid list ({type(e).__name__}: {e})")
+            return None
 
 
 def _build_supplemental_display(supp: pd.DataFrame) -> pd.DataFrame:
@@ -553,12 +628,20 @@ def _upload_summary(all_clients, pastdue, snapshot_dir, today=None, watch=None, 
         al = str(a or "").lower()
         return (str(NPN) in str(a)) or (_LN in al and _FN in al)
     _his_ids_us, _his_names_us = set(), set()
+    # Every app id an EARLIER month's export already held: never a new sale today. A
+    # plan year hand-over brings back app ids the tracker set aside (diff.build_all_clients
+    # sets next year's apps aside until Jan 1) and restores this year's plans whose rows
+    # HealthSherpa dropped; neither is a sale. (Ethan 2026-12-02)
+    _older_ids = set()
     for _sp in hs:                            # ALL HS snapshots
         try:
             _pdf = pd.read_parquet(_sp)
         except Exception:
             continue
         _plc = {c.lower(): c for c in _pdf.columns}
+        if _sp != hs[-1] and "ffm_app_id" in _plc:
+            _older_ids.update(re.sub(r"\.0$", "", str(_v).strip())
+                              for _v in _pdf[_plc["ffm_app_id"]].dropna())
         if "policy_aor" not in _plc:
             continue
         _hu = _pdf[_plc["policy_aor"]].apply(_aor_is_his_us)
@@ -616,6 +699,7 @@ def _upload_summary(all_clients, pastdue, snapshot_dir, today=None, watch=None, 
                        # "" / "commission" = confirmed; "sync" / "active" = inferred-recency
     active_mine = {}   # currently active AND credited to the agent — win-back proof
     taken_pids = set()  # policy ids whose AOR is another agent — never a NEW SALE of his
+    old_pids = set()    # this year's plan behind a set-aside next-year app — never a NEW SALE
     # The buckets are keyed by NAME (that is what known_*.json store), but two
     # different people can share a name. So each bucket entry also carries the
     # identity of the row(s) that put it there: the ffm_app_id, or name@state for a
@@ -626,6 +710,7 @@ def _upload_summary(all_clients, pastdue, snapshot_dir, today=None, watch=None, 
     # id (old app lapsed, new one active) is still recognised as the same client.
     lost_ids, aor_ids, act_ids, _row_pk = {}, {}, {}, {}
     rlost_ids = {}
+    vexp_ids = {}
     _act_rows = []     # active_mine rows with their contact info, for the approval switches
     def _cell(v):
         return "" if v is None or (isinstance(v, float) and pd.isna(v)) else str(v).strip()
@@ -668,6 +753,7 @@ def _upload_summary(all_clients, pastdue, snapshot_dir, today=None, watch=None, 
                 pass
             elif "Verification expired" in _reason:
                 vexp[k] = _disp(f, l)
+                vexp_ids.setdefault(k, set()).add(_id)
             elif "AOR taken" in _reason:
                 # taken clients are now reclassified Terminated, but they belong
                 # in the "taken by another agent" bucket, not generic "lost"
@@ -723,6 +809,21 @@ def _upload_summary(all_clients, pastdue, snapshot_dir, today=None, watch=None, 
             # whole summary — treat missing applicant_count as 1 explicitly.
             _n = pd.to_numeric(r.get("applicant_count"), errors="coerce")
             polmem[pid] = 1 if pd.isna(_n) else max(int(_n), 1)
+        # Next year's app set aside behind this year's plan (diff.build_all_clients,
+        # Ethan 2026-12-02). The row's own id is then this year's plan, which
+        # HealthSherpa no longer exports: an old plan, never a new sale. The next-year
+        # app is the one that can be a sale (as before the set-aside), and it stays in
+        # known_policies.json so taking over on Jan 1 doesn't make it "new" again.
+        nid = re.sub(r"\.0$", "", _cell(r.get("next_app_id")))
+        if nid and nid.lower() not in ("nan", "none", "<na>"):
+            if pid and pid.lower() != "nan":
+                old_pids.add(pid)
+            pol.add(nid)
+            polname.setdefault(nid, _disp(f, l))
+            if k in aor or _never_mine:
+                taken_pids.add(nid)
+            _n = pd.to_numeric(r.get("next_app_members"), errors="coerce")
+            polmem[nid] = 1 if pd.isna(_n) else max(int(_n), 1)
 
     if rollover:
         print(f"  Plan-year rollover guard: held {len(rollover)} client(s) out of the loss "
@@ -893,7 +994,7 @@ def _upload_summary(all_clients, pastdue, snapshot_dir, today=None, watch=None, 
     _new_aor_keys = [] if day_aor is None else [k for k in aor if k not in day_aor]
     # Expired verifications share the known_lapsed baseline so a client already
     # texted under either label never re-alerts when they move between buckets.
-    new_vexp = _new(vexp, day_lost)
+    _new_vexp_keys = [] if day_lost is None else [k for k in vexp if k not in day_lost]
     new_pd = _new(pdue, day_pd)
     # Win-backs: was lost/taken at the last text, now active AND his again.
     # (Ethan 2026-07-08: "if I ever get a person back that was lost or win them
@@ -1044,7 +1145,7 @@ def _upload_summary(all_clients, pastdue, snapshot_dir, today=None, watch=None, 
     # into the baselines, so they never surface as "new" later; the marker is deleted
     # only once the text carrying that line has actually sent. (Ethan 2026-10-28)
     _corr = None
-    _corr_lost, _corr_aor, _corr_rlost = [], [], []
+    _corr_lost, _corr_aor, _corr_rlost, _corr_vexp = [], [], [], []
     _corr_won = set()
     try:
         from tracker.correction import load_correction, match_sets
@@ -1058,6 +1159,9 @@ def _upload_summary(all_clients, pastdue, snapshot_dir, today=None, watch=None, 
         _corr_lost = [k for k in _new_lost_keys if _is_corr(k, lost_ids)]
         _corr_aor = [k for k in _new_aor_keys if _is_corr(k, aor_ids)]
         _corr_rlost = [k for k in _new_rlost_keys if _is_corr(k, rlost_ids)]
+        # An expired verification the correction re-sorts (e.g. a client a next-year app
+        # had wrongly shown as won back) is part of that one line, not a fresh ⚠️ alert.
+        _corr_vexp = [k for k in _new_vexp_keys if _is_corr(k, vexp_ids)]
         _corr_won = {k for k in won_lost_keys + won_aor_keys if _is_corr(k, act_ids)}
     new_lost   = [lost[k] for k in _new_lost_keys if k not in _corr_lost and _fresh_lost(k)]
     stale_lost = [lost[k] for k in _new_lost_keys if k not in _corr_lost and not _fresh_lost(k)]
@@ -1066,11 +1170,13 @@ def _upload_summary(all_clients, pastdue, snapshot_dir, today=None, watch=None, 
     _conf_aor = [k for k in _new_aor_keys if k in base_rlost and k not in _corr_aor]
     new_aor = [aor[k] for k in _new_aor_keys if k not in _corr_aor and k not in _conf_aor]
     new_rlost = [rlost[k] for k in _new_rlost_keys if k not in _corr_rlost]
+    new_vexp = [vexp[k] for k in _new_vexp_keys if k not in _corr_vexp]
     won_lost = [base_lost[k] for k in won_lost_keys if k not in _corr_won]
     won_aor = [base_aor[k] for k in won_aor_keys if k not in _corr_won]
     # day-total: new since today's opening, EXCLUDING policies taken by another agent
     # (an old app that only just reappeared under a foreign AOR is not a new sale).
-    new_pol = [p for p in pol if p not in day_start_pol and p not in taken_pids]
+    new_pol = [p for p in pol if p not in day_start_pol and p not in taken_pids and p not in old_pids
+               and p not in _older_ids]
     new_pol_n = 0 if first_run else len(new_pol)
     new_mem = 0 if first_run else sum(polmem.get(p, 1) for p in new_pol)
 
@@ -1096,7 +1202,7 @@ def _upload_summary(all_clients, pastdue, snapshot_dir, today=None, watch=None, 
         _day_file.write_text(json.dumps({
             "date": _today_str, "policies": sorted(day_start_pol),
             "lost": {**(day_lost or {}), **{k: lost[k] for k in _corr_lost},
-                     **{k: rlost[k] for k in _corr_rlost}},
+                     **{k: rlost[k] for k in _corr_rlost}, **{k: vexp[k] for k in _corr_vexp}},
             "aor": {**(day_aor or {}), **{k: aor[k] for k in _corr_aor}},
             "pastdue": day_pd or {},
         }, indent=1))
@@ -1193,7 +1299,7 @@ def _upload_summary(all_clients, pastdue, snapshot_dir, today=None, watch=None, 
             _cl.append(f"{len(_c_in)} now counted active: {_fmt(_c_in)}")
         _note = str(_corr.get("note") or "").strip()
         lines.append("🧹 Tracker correction (not new): " + " / ".join(_cl) + (f" — {_note}" if _note else ""))
-        print(f"  Upload summary: correction marker moved {len(_corr_lost) + len(_corr_aor) + len(_corr_rlost)} lost/taken and "
+        print(f"  Upload summary: correction marker moved {len(_corr_lost) + len(_corr_aor) + len(_corr_rlost) + len(_corr_vexp)} lost/taken and "
               f"{len(_corr_won)} won-back entr(ies) into the correction line")
     # Watch-tab flags (never counted). Each name is texted ONCE: a line lists only the
     # names not texted before (data/watch_texted.json, saved when the text sends), and
@@ -2006,6 +2112,7 @@ def run_report(settings: dict) -> None:
                            f"{s['cancelled_inactive'] + s['cancelled_dropped']} marked cancelled "
                            f"({s['protected_new_sales']} new sales protected, {s.get('absent_kept', 0)} kept: absent from book, not cancelled)", "cigna")
 
+    _pay_df = None   # the payments sheet, read once below and reused by loss dating
     # HealthSherpa verification truth: an EXPIRED DMI/SVI follow-up means the
     # subsidy / eligibility is lost, so the client is effectively gone. Mark them
     # Cancelled so they drop off active + past-due and flow into Re-Engage outreach.
@@ -2022,6 +2129,37 @@ def run_report(settings: dict) -> None:
                 else pd.Series(pd.NaT, index=all_clients.index))
         _today = pd.Timestamp.today().normalize()
         _exp = ((_numcol("dmi_expired") > 0) | (_numcol("svi_expired") > 0)) & ~(_eff > _today)
+        # ...and NOT a client he is still being PAID on: the newest commission
+        # statement pays them for current coverage, so the plan is still in force.
+        # (Ethan 2026-12-02: "if I'm getting paid on it, then it's still active".)
+        # Matched by carrier policy id, else first+last name within the same carrier.
+        if _exp.any():
+            try:
+                from tracker.commissions import parse_payments_sheet
+                from tracker.sheets import _open_sheet
+                _purl = settings.get("payments_sheet_url")
+                _pay_df = (parse_payments_sheet(_open_sheet(_purl, settings.get("impersonation_target", "")))
+                           if _purl else None)
+            except Exception as _e:
+                print(f"  (payments sheet read failed: {type(_e).__name__}: {_e})")
+                _pay_df = None
+            _cp = _currently_paid(settings, pay_df=_pay_df)
+            if _cp:
+                def _paid_now(r):
+                    _pn = _pay_polnorm(r.get("policy_number"))
+                    if _pn and _pn in _cp["policies"]:
+                        return True
+                    _b = _pay_brand(r.get("carrier"))
+                    _f = str(r.get("first_name") or "").split()
+                    _l = str(r.get("last_name") or "")
+                    _nks = {re.sub(r"[^a-z]", "", f"{r.get('first_name') or ''}{_l}".lower()),
+                            _pay_name_key(f"{_f[0]} {_l}") if _f and _l.strip() else ""} - {""}
+                    return any((_b, _nk) in _cp["names"] for _nk in _nks)
+                _paid = all_clients.index[_exp][all_clients.loc[_exp].apply(_paid_now, axis=1).values]
+                if len(_paid):
+                    _exp.loc[_paid] = False
+                    print(f"  Follow-up truth: {len(_paid)} client(s) with an expired verification kept "
+                          f"active — still paid on the {_cp['as_of']} commission statement")
         if _exp.any():
             if "cancel_reason" not in all_clients.columns:
                 all_clients["cancel_reason"] = ""
@@ -2312,7 +2450,7 @@ def run_report(settings: dict) -> None:
     # Without this they'd be counted active-forever in the month-over-month engine
     # and never register as a loss, understating churn and overstating LTV. Runs last,
     # after every status rule, so "who's gone" is final.
-    _last_paid = _build_last_paid(settings)
+    _last_paid = _build_last_paid(settings, pay_df=_pay_df)
     all_clients = assign_loss_months(all_clients, last_paid=_last_paid)
 
     # Tenure = how long the client has been on YOUR book, NOT the policy's
