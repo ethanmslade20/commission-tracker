@@ -1,0 +1,36 @@
+# Visits the Streamlit Cloud app on a timer so it never goes to sleep.
+# See scripts/keep_awake.py. Runs free (public repo). Run it by hand from
+# the repo's Actions tab ("Keep app awake" -> Run workflow).
+name: Keep app awake
+
+on:
+  schedule:
+    # Every 4 hours, at minute 23 (GitHub can start scheduled runs late).
+    - cron: "23 */4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: keep-awake
+  cancel-in-progress: false
+
+jobs:
+  wake:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install headless browser
+        run: |
+          pip install playwright==1.49.1
+          python -m playwright install --with-deps chromium
+
+      - name: Visit the app (wake it if asleep)
+        run: python scripts/keep_awake.py
