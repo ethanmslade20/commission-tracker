@@ -39,14 +39,55 @@ st.markdown(
 )
 
 # ── PIN gate ──────────────────────────────────────────────────────────────────
+# The PIN and the stay-logged-in token are NOT in this file (the repo is public).
+# On Streamlit Cloud they come from the app's Secrets, as top-level keys:
+#     app_pin    = "<digits only, 4-8 long>"
+#     auth_token = "<long random string>"
+# Local runs (no cloud credentials) fall back to PIN "0000" and a throwaway
+# token. On the cloud there is NO fallback: without app_pin the app stays locked.
+import hmac
+import os
+import secrets as _secrets
+
+
+def _gate_value(name: str) -> str:
+    """A gate setting from Streamlit secrets, else an env var (APP_PIN, AUTH_TOKEN)."""
+    try:
+        val = st.secrets.get(name)
+    except Exception:  # no secrets file at all (local run)
+        val = None
+    return str(val or os.environ.get(name.upper(), "")).strip()
+
+
+def _gate_is_cloud() -> bool:
+    try:
+        return "gcp_service_account" in st.secrets
+    except Exception:
+        return False
+
+
+@st.cache_resource
+def _throwaway_token() -> str:
+    """Random per-server token, used only when auth_token isn't set. Card links
+    still work; it just changes whenever the app restarts."""
+    return _secrets.token_urlsafe(24)
+
+
+def _same(a: str, b: str) -> bool:
+    return bool(a) and bool(b) and hmac.compare_digest(a.encode(), b.encode())
+
+
+_APP_PIN = _gate_value("app_pin") or ("" if _gate_is_cloud() else "0000")
+_AUTH_TOKEN = _gate_value("auth_token") or _throwaway_token()
+_PIN_LEN = len(_APP_PIN) or 4
+
 if "authenticated" not in st.session_state:
     st.session_state.authenticated = False
 
 # Keep the login across the full-page reload a Dashboard card link triggers:
 # unlocking adds ?k=<token> to the URL, which survives reloads so the PIN isn't
-# re-asked. (Casual deterrent only — the app code is public.)
-_AUTH_TOKEN = "ok2026"
-if st.query_params.get("k") == _AUTH_TOKEN:
+# re-asked (and makes a bookmarkable link).
+if _same(str(st.query_params.get("k") or ""), _AUTH_TOKEN):
     st.session_state.authenticated = True
 
 if not st.session_state.authenticated:
@@ -157,11 +198,19 @@ if not st.session_state.authenticated:
     </style>
     <div class="lock-circle">{_lock_svg}</div>
     <div class="lock-title">{_lock_svg} {_AGENT_NAME} Book of Business</div>
-    <div class="lock-sub">Enter your 4-digit PIN to continue.</div>
+    <div class="lock-sub">Enter your {_PIN_LEN}-digit PIN to continue.</div>
     <div class="lock-divider"></div>
     """, unsafe_allow_html=True)
 
-    pin = st.text_input("PIN", type="password", max_chars=4, placeholder="••••", label_visibility="collapsed")
+    if not _APP_PIN:
+        # Cloud with no app_pin secret: stay locked rather than fall back to a
+        # value that is visible in the public code.
+        st.error("Locked: no PIN is set up. Add app_pin at the TOP of this app's "
+                 "Secrets on Streamlit Cloud (above any [section] line).")
+        st.stop()
+
+    pin = st.text_input("PIN", type="password", max_chars=_PIN_LEN, placeholder="•" * _PIN_LEN,
+                        label_visibility="collapsed")
 
     # Force the iOS numeric keypad (not the full keyboard) for PIN entry.
     import streamlit.components.v1 as _components
@@ -191,13 +240,13 @@ if not st.session_state.authenticated:
         height=0,
     )
 
-    submitted = st.button("🔒 Unlock", use_container_width=True) or (len(pin) == 4)
+    submitted = st.button("🔒 Unlock", use_container_width=True) or (len(pin) == _PIN_LEN)
     st.markdown(
         f'<div class="lock-note">{_shield_svg} Your data is encrypted and secure</div>',
         unsafe_allow_html=True,
     )
     if submitted:
-        if pin == "1212":
+        if _same(pin.strip(), _APP_PIN):
             st.session_state.authenticated = True
             st.query_params["k"] = _AUTH_TOKEN
             st.rerun()
