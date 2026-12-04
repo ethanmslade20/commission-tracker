@@ -24,10 +24,16 @@ STAY_S = 20  # stay on the page so it counts as a visit
 
 
 def app_loaded(page) -> bool:
-    """True once the Streamlit app itself has rendered (it sits in an iframe)."""
+    """True once app.py has actually run and drawn something (the PIN box or
+    any text), which only happens after a live connection to the server.
+    The app sits in an iframe, so check every frame."""
+    drawn_by_app = (
+        '[data-testid="stTextInput"], [data-testid="stMarkdownContainer"], '
+        '[data-testid="stButton"]'
+    )
     for frame in page.frames:
         try:
-            if frame.locator('[data-testid="stApp"]').count() > 0:
+            if frame.locator(drawn_by_app).count() > 0:
                 return True
         except Exception:
             pass
