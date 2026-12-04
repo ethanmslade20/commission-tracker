@@ -40,9 +40,11 @@ st.markdown(
 
 # ── PIN gate ──────────────────────────────────────────────────────────────────
 # The PIN and the stay-logged-in token are NOT in this file (the repo is public).
-# On Streamlit Cloud they come from the app's Secrets, as top-level keys:
+# On Streamlit Cloud they come from the app's Secrets:
 #     app_pin    = "<digits only, 4-8 long>"
 #     auth_token = "<long random string>"
+# Best at the top of the box, but they're also found inside a [section] and in
+# any letter case, since a paste below [gcp_service_account] lands in that section.
 # Local runs (no cloud credentials) fall back to PIN "0000" and a throwaway
 # token. On the cloud there is NO fallback: without app_pin the app stays locked.
 import hmac
@@ -51,12 +53,19 @@ import secrets as _secrets
 
 
 def _gate_value(name: str) -> str:
-    """A gate setting from Streamlit secrets, else an env var (APP_PIN, AUTH_TOKEN)."""
+    """A gate setting from Streamlit secrets (top level first, then inside any
+    [section]; any letter case), else an env var (APP_PIN, AUTH_TOKEN)."""
     try:
-        val = st.secrets.get(name)
+        top = dict(st.secrets.items())
     except Exception:  # no secrets file at all (local run)
-        val = None
-    return str(val or os.environ.get(name.upper(), "")).strip()
+        top = {}
+    places = [top] + [v for v in top.values() if hasattr(v, "items")]
+    for place in places:
+        for key, val in place.items():
+            if str(key).strip().lower() == name and not hasattr(val, "items"):
+                if str(val).strip():
+                    return str(val).strip()
+    return os.environ.get(name.upper(), "").strip()
 
 
 def _gate_is_cloud() -> bool:
@@ -205,8 +214,8 @@ if not st.session_state.authenticated:
     if not _APP_PIN:
         # Cloud with no app_pin secret: stay locked rather than fall back to a
         # value that is visible in the public code.
-        st.error("Locked: no PIN is set up. Add app_pin at the TOP of this app's "
-                 "Secrets on Streamlit Cloud (above any [section] line).")
+        st.error("Locked: no PIN is set up. Add app_pin to this app's Secrets on "
+                 "Streamlit Cloud, click Save, then Reboot the app.")
         st.stop()
 
     pin = st.text_input("PIN", type="password", max_chars=_PIN_LEN, placeholder="•" * _PIN_LEN,
